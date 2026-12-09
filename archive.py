@@ -4,7 +4,7 @@
 One run = one fetch of the statewide /events feed (scheduled every 15 min, at :07 :22 :37 :52, by GitHub Actions).
 
 Tables (CSV, one file per month, under data/):
-  runs/YYYY-MM.csv     run_id, scheduled_at, started_at, status (ok | failed), n_events, error
+  runs/YYYY-MM.csv     run_id, scheduled_at, started_at, status (ok | failed | push_failed), n_events, error
   events/YYYY-MM.csv   one row per event_id (month of first_seen): the latest 511NY fields + first_seen, last_seen
   changes/YYYY-MM.csv  event_id, seen_at, field, old, new — every change of a tracked field, plus the pseudo-field
                        `_present` ("" -> "1" first appearance, "1" -> "0" gone from the feed, "0" -> "1" back again)
@@ -318,7 +318,7 @@ def active_at(ts: str | float) -> dict:
     values as of ts. Resolution = run spacing (the state at ts is the state of the last successful run <= ts).
     coverage = 'ok' | 'gap' (no successful run within GAP_SECONDS before ts) | 'before_archive'."""
     t = ts if isinstance(ts, (int, float)) else parse_iso(ts)
-    runs = sorted(parse_iso(r["started_at"]) for r in read_all("runs") if r["status"] == "ok")
+    runs = sorted(parse_iso(r["started_at"]) for r in read_all("runs") if r["status"] in ("ok", "push_failed"))  # push_failed: fetched; committed by the next run
     prev = [r for r in runs if r <= t]
     if not prev:
         return {"at": iso(t), "coverage": "before_archive", "as_of_run": None, "events": []}

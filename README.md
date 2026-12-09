@@ -17,7 +17,7 @@ private repository by the scheduled workflow.
 ## Tables written (CSV per month, UTC)
 | table | columns |
 |---|---|
-| `data/runs/` | run_id, scheduled_at, started_at, status (ok/failed), n_events, error |
+| `data/runs/` | run_id, scheduled_at, started_at, status (ok/failed/push_failed), n_events, error |
 | `data/events/` | event_id, category, type, road, direction, description, lanes, start, end, geometry, updated, first_seen, last_seen |
 | `data/changes/` | event_id, seen_at, field, old, new (`_present`: appear ""→1, gone 1→0, back 0→1) |
 | `data/gaps.csv` | no_data_from, no_data_to, minutes (successful runs more than 25 min apart) |
@@ -30,6 +30,8 @@ printed; the workflow log prints counts and timings only.
 If `ARCHIVE_TOKEN` is missing, expired or invalid, the run fails with the error **"ARCHIVE_TOKEN expired/invalid"**;
 the failed run is kept in the Actions cache and written to `runs` (plus a `gaps` row) by the next good run. A warning
 appears 7 days before the token expires.
+A push to the data repository is tried 3 times, 20 s apart. If all fail, the run is marked `push_failed`, its
+files stay in the Actions cache, and the next run commits them.
 
 The external cron uses its own fine-grained token (only this repository, Actions: read and write), stored only in the
 cron service. If it expires, dispatches fail (the cron service emails the owner) and the GitHub backup schedule keeps

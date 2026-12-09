@@ -21,7 +21,7 @@ jobs:
   archive:
     if: github.repository == 'IzbassarO/ny511-archiver'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7          # fetch ~2 min + up to 3 push attempts
     steps:
       - uses: actions/checkout@v4
       - name: Check ARCHIVE_TOKEN
@@ -61,6 +61,12 @@ jobs:
           path: archive/.state-cache
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
+      - name: Restore files an earlier run could not push
+        run: |
+          if [ -d archive/.state-cache/unpushed ]; then
+            cp -a archive/.state-cache/unpushed/. archive/
+            echo "restored files from a run whose push failed; this run commits them"
+          fi
       - name: Fetch and archive
         env:
           ARCHIVE_ROOT: archive
@@ -73,12 +79,6 @@ jobs:
         env:
           ARCHIVE_ROOT: archive
         run: python3 archive.py --record-failure "ARCHIVE_TOKEN expired/invalid" || true
-      - name: Save state
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: archive/.state-cache
-          key: state-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Commit to the data repo if data changed
         if: always() && steps.token.outcome == 'success'
         working-directory: archive
@@ -88,7 +88,25 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add data state
             git commit -q -m "511NY archive $(date -u +%Y-%m-%dT%H:%MZ)"
-            git pull -q --rebase && git push -q
+            for i in 1 2 3; do   # GitHub sometimes rejects a push with a transient server error
+              if git pull -q --rebase && git push -q; then rm -rf .state-cache/unpushed; exit 0; fi
+              git rebase --abort 2>/dev/null || true
+              if [ "$i" -lt 3 ]; then echo "push attempt $i failed; retrying in 20 s"; sleep 20; fi
+            done
+            # Still failing: mark this run push_failed and keep every file not yet on the remote in the cache;
+            # the next run restores them and commits them.
+            sed -i -E "s/^(${GITHUB_RUN_ID},[^,]*,[^,]*),ok,/\1,push_failed,/" data/runs/*.csv
+            mkdir -p .state-cache/unpushed
+            git diff --name-only -z '@{u}' -- data state | xargs -0 -r cp --parents -t .state-cache/unpushed
+            echo "::error title=Push failed::Push to the data repo failed 3 times; this run's files are kept in the cache and the next run commits them."
+            exit 1
           else
+            rm -rf .state-cache/unpushed
             echo "no data change; nothing committed"
           fi
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: archive/.state-cache
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
