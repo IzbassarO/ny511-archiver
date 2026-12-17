@@ -21,21 +21,16 @@ private repository by the scheduled workflow.
 | `data/events/` | event_id, category, type, road, direction, description, lanes, start, end, geometry, updated, first_seen, last_seen |
 | `data/changes/` | event_id, seen_at, field, old, new (`_present`: appear ""→1, gone 1→0, back 0→1) |
 | `data/gaps.csv` | no_data_from, no_data_to, minutes (successful runs more than 25 min apart) |
-| `data/filled.csv` | slot, gap_from, gap_to, filled, n_events, changes_across — one row per missing 15-min slot. `filled=1` when the runs on both sides of the gap saw the same feed (no event appeared, changed or went away): the slot carries the earlier state forward, and `active_at` reports coverage `filled`. `filled=0`: something changed inside the gap, time unknown. Derived; rebuilt on every new gap or with `python3 archive.py --rebuild-filled` |
+| `data/filled.csv` | one row per failed run: run_id, slot, scheduled_at, started_at, error, prev_ok, next_ok, filled, n_events, changes_across. `filled=1`: the runs before and after saw the same feed, so the failed slot takes the `prev_ok` state; `0`: something changed in between; empty: still pending. Derived; observed tables are not edited |
 | `data/raw/` | gzipped daily snapshot + raw records of each run's new/changed events |
-
-## Failures and retries
-- **511NY slow or down.** CARS sits behind nginx (HTTP 504 after 60 s) and the statewide body takes ~3–4 min. The read
-  timeout is 90 s; timeouts, dropped connections and HTTP 429/5xx are tried up to 3 times (20 s, then 40 s apart, no new
-  try after 5 min). The run row's error then reads e.g. `TimeoutError x3`. 401/403 are not retried.
-- **GitHub API briefly unavailable.** The token check tries 3 times, 15 s apart. Only 401/403/404 (or no token) is
-  reported as "ARCHIVE_TOKEN expired/invalid"; a persistent 5xx is logged as "GitHub API unavailable (HTTP …)".
 
 ## Secrets (repository secrets only)
 `NY511_USERNAME`, `NY511_PASSWORD` (511NY developer account) and `ARCHIVE_TOKEN` (fine-grained token limited to the
 data repository, Contents: read and write). Credentials go only into the HTTP Authorization header and are never
 printed; the workflow log prints counts and timings only.
-If `ARCHIVE_TOKEN` is missing, expired or invalid, the run fails with the error **"ARCHIVE_TOKEN expired/invalid"**;
+The token check tries 3 times (15 s apart) when GitHub answers 5xx or the network fails; that case is logged as
+"GitHub API unavailable (HTTP …)", not as an expired token.
+If `ARCHIVE_TOKEN` is missing, expired or invalid (HTTP 401/403/404), the run fails with the error **"ARCHIVE_TOKEN expired/invalid"**;
 the failed run is kept in the Actions cache and written to `runs` (plus a `gaps` row) by the next good run. A warning
 appears 7 days before the token expires.
 A push to the data repository is tried 3 times, 20 s apart. If all fail, the run is marked `push_failed`, its

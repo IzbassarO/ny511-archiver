@@ -21,7 +21,7 @@ jobs:
   archive:
     if: github.repository == 'IzbassarO/ny511-archiver'
     runs-on: ubuntu-latest
-    timeout-minutes: 13         # fetch ~4 min, up to 3 tries within 5 min (+ last body ~4 min), + 3 push attempts
+    timeout-minutes: 7          # fetch ~2 min + up to 3 push attempts
     steps:
       - uses: actions/checkout@v4
       - name: Check ARCHIVE_TOKEN
