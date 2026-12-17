@@ -152,14 +152,37 @@ class ArchiveTest(unittest.TestCase):
                          [(str(int(T0 + 900)), "1", "1", archive.iso(T0)),
                           (str(int(T0 + 1800)), "1", "1", archive.iso(T0))])
 
-    def test_failed_run_not_filled_when_feed_changed(self):
+    def test_failed_run_partial_when_change_has_no_time(self):
         go(T0, [ev("A")])
         go(T0 + 900, None, "TimeoutError")
-        go(T0 + 1800, [ev("A"), ev("B")])                              # B appeared: unknown when
+        go(T0 + 1800, [ev("A"), ev("B")])                              # B appeared, no 511NY time: uncertain
         f = archive.read_csv(archive.ROOT / "data" / "filled.csv")
-        self.assertEqual([(r["filled"], r["changes_across"], r["n_events"]) for r in f], [("0", "1", "")])
-        self.assertEqual(archive.rebuild_filled(), 0)
+        self.assertEqual([(r["filled"], r["n_events"], r["n_uncertain"]) for r in f], [("partial", "1", "1")])
+        fe = {(r["event_id"], r["present"], r["rule"]) for r in archive.read_all("filled_events")}
+        self.assertEqual(fe, {("A", "1", "unchanged"), ("B", "?", "uncertain")})
 
+    def test_changes_placed_at_511ny_times(self):
+        ms = lambda t: {"time": int(t * 1000), "utcOffset": 0}
+        def seg(eid, upd, exp, desc="Snow"):
+            e = ev(eid, desc)
+            e["update-time"], e["update-expiry-time"] = ms(upd), ms(exp)
+            return e
+        go(T0, [ev("A"), seg("W", T0 - 600, T0 + 1200), seg("C", T0 - 600, T0 + 99999)])
+        for k in (1, 2, 3):
+            go(T0 + 900 * k, None, "TimeoutError")
+        # after the gap: W expired at T0+1200, N appeared at T0+2000, C changed at T0+1000
+        go(T0 + 3600, [ev("A"), seg("N", T0 + 2000, T0 + 99999), seg("C", T0 + 1000, T0 + 99999, "Ice")])
+        f = archive.read_csv(archive.ROOT / "data" / "filled.csv")
+        self.assertEqual([(r["filled"], r["n_events"]) for r in f], [("1", "3"), ("1", "2"), ("1", "3")])
+        fe = {}
+        for r in archive.read_all("filled_events"):
+            fe.setdefault(r["run_id"], {})[r["event_id"]] = (r["rule"], r["state_as_of"])
+        a, b = archive.iso(T0), archive.iso(T0 + 3600)
+        self.assertEqual(fe[str(int(T0 + 900))], {"A": ("unchanged", a), "W": ("gone_at_expiry", a),
+                                                   "C": ("changed", a)})
+        self.assertEqual(fe[str(int(T0 + 1800))], {"A": ("unchanged", a), "C": ("changed", b)})
+        self.assertEqual(fe[str(int(T0 + 2700))], {"A": ("unchanged", a), "C": ("changed", b),
+                                                    "N": ("appeared", b)})
 
 if __name__ == "__main__":
     unittest.main()

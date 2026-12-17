@@ -21,7 +21,8 @@ private repository by the scheduled workflow.
 | `data/events/` | event_id, category, type, road, direction, description, lanes, start, end, geometry, updated, first_seen, last_seen |
 | `data/changes/` | event_id, seen_at, field, old, new (`_present`: appear ""→1, gone 1→0, back 0→1) |
 | `data/gaps.csv` | no_data_from, no_data_to, minutes (successful runs more than 25 min apart) |
-| `data/filled.csv` | one row per failed run: run_id, slot, scheduled_at, started_at, error, prev_ok, next_ok, filled, n_events, changes_across. `filled=1`: the runs before and after saw the same feed, so the failed slot takes the `prev_ok` state; `0`: something changed in between; empty: still pending. Derived; observed tables are not edited |
+| `data/filled.csv` | one row per failed run: run_id, slot, scheduled_at, started_at, error, prev_ok, next_ok, filled, n_events, n_uncertain, changes_across. `filled=1`: every event of the slot known; `partial`: some uncertain; empty: no successful run after it yet |
+| `data/filled_events/` | run_id, slot, event_id, present (`1` / `?`), state_as_of, rule, switch_at — the events of each failed slot. Unchanged events keep the `prev_ok` state; a change is placed at the time 511NY gives for it (`update-time` for appear/change, `update-expiry-time` for an expired winter segment); without such a time the event is `uncertain` (or `version_unknown` if present on both sides). Read values with `active_at(state_as_of)`. Derived; observed tables are not edited |
 | `data/raw/` | gzipped daily snapshot + raw records of each run's new/changed events |
 
 ## Secrets (repository secrets only)

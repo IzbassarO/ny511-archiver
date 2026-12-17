@@ -10,12 +10,14 @@ Tables (CSV, one file per month, under data/):
                        `_present` ("" -> "1" first appearance, "1" -> "0" gone from the feed, "0" -> "1" back again)
   gaps.csv             no_data_from, no_data_to, minutes — successful runs more than GAP_SECONDS (25 min) apart
   filled.csv           one row per failed run: run_id, slot, scheduled_at, started_at, error, prev_ok, next_ok, filled,
-                       n_events, changes_across. filled=1: the successful runs before and after saw the same feed (no
-                       event appeared, changed or went away), so the failed run's slot takes the prev_ok state
-                       (active_at(prev_ok)). filled=0: something changed in between, time unknown. filled="" (pending):
-                       no successful run yet. Derived only, rebuilt on every write (`python3 archive.py --rebuild-filled`).
-  raw/YYYY-MM/YYYY-MM-DD.json.gz        the day's first full Onondaga snapshot (written once)
-  raw/YYYY-MM/YYYY-MM-DD/HHMMSS.json.gz the raw record of every event that appeared or changed in that run
+                       n_events, n_uncertain, changes_across. filled=1: every event of the slot is known; partial: some
+                       are uncertain; "": no successful run after the failure yet.
+  filled_events/YYYY-MM.csv  run_id, slot, event_id, present (1 | ? = uncertain), state_as_of (prev_ok or next_ok:
+                       read the values with active_at(state_as_of)), rule, switch_at. An event unchanged across the gap
+                       keeps the prev_ok state; a change is placed at the time 511NY gives for it (update-time for
+                       appear/change, update-expiry-time for a winter segment that expired); otherwise uncertain
+                       (present ?) or version_unknown (present 1, state_as_of empty: which version is not known).
+                       Both are derived only, rebuilt on every write (`python3 archive.py --rebuild-filled`).
 Winter road-condition segments with "no active reporting" are not events and are skipped.
 
 Times are UTC ("...Z"). Resolution is the run spacing: an event first seen at seen_at appeared between the previous
@@ -54,7 +56,8 @@ RUN_FIELDS = ["run_id", "scheduled_at", "started_at", "status", "n_events", "err
 CHANGE_FIELDS = ["event_id", "seen_at", "field", "old", "new"]
 GAP_FIELDS = ["no_data_from", "no_data_to", "minutes"]
 FILL_FIELDS = ["run_id", "slot", "scheduled_at", "started_at", "error", "prev_ok", "next_ok", "filled", "n_events",
-               "changes_across"]
+               "n_uncertain", "changes_across"]
+FILL_EVENT_FIELDS = ["run_id", "slot", "event_id", "present", "state_as_of", "rule", "switch_at"]
 
 
 def iso(t: float) -> str:
@@ -321,29 +324,132 @@ def run(run_info: dict, events: list | None, error: str = "") -> dict:
 
 
 # ------------------------------------------------------------------ filling failed runs
+def _api_time(o) -> str:
+    """CARS time object -> ISO UTC ('' when absent)."""
+    if not isinstance(o, dict) or o.get("time") in (None, ""):
+        return ""
+    return iso(int(o["time"]) / 1000)
+
+
+def _raw_index() -> dict[str, list[tuple[str, dict]]]:
+    """event_id -> [(retained_at, raw CARS record)] from every raw file (daily snapshots and per-run changes)."""
+    idx: dict[str, list[tuple[str, dict]]] = {}
+    for f in sorted((data() / "raw").glob("**/*.json.gz")):
+        try:
+            with gzip.open(f) as g:
+                d = json.load(g)
+        except (OSError, ValueError):
+            continue
+        at = d.get("snapshot_at") or d.get("seen") or ""
+        for e in d.get("events") or []:
+            if isinstance(e, dict) and e.get("event-id") not in (None, ""):
+                idx.setdefault(str(e["event-id"]), []).append((at, e))
+    for v in idx.values():
+        v.sort(key=lambda x: x[0])
+    return idx
+
+
+def _present(changes: list[dict], at: str) -> set[str]:
+    """Event ids present in the feed as of the successful run at `at` (replay of the _present changes)."""
+    last: dict[str, tuple[str, str]] = {}
+    for c in changes:
+        if c["field"] == "_present" and c["seen_at"] <= at:
+            if c["event_id"] not in last or c["seen_at"] >= last[c["event_id"]][0]:
+                last[c["event_id"]] = (c["seen_at"], c["new"])
+    return {k for k, (_, v) in last.items() if v == "1"}
+
+
+def _gap_plan(a: str, b: str, changes: list[dict], raw: dict, updated: dict) -> dict[str, tuple[str, str]]:
+    """For one gap between successful runs a and b: event_id -> (rule, switch_time). rule:
+    unchanged        same at a and b: state of a throughout
+    appeared         absent at a, present at b; appears at its 511NY update-time (inside the gap)
+    changed          fields differ at b; state of a before its 511NY update-time, state of b from it on
+    gone_at_expiry   present at a, absent at b; leaves at the update-expiry-time of its record (inside the gap),
+                     used only when that record is the event's latest version at a (same update-time)
+    version_unknown  present at a and b, fields changed, but no 511NY time inside the gap: present, values unknown
+    uncertain        appeared/gone across the gap but 511NY gives no time inside the gap: unknown in every slot"""
+    pa, pb = _present(changes, a), _present(changes, b)
+    across = [c for c in changes if a < c["seen_at"] <= b]
+    touched = {c["event_id"] for c in across}
+    plan: dict[str, tuple[str, str]] = {e: ("unchanged", "") for e in (pa & pb) - touched}
+    for eid in touched | (pa ^ pb):
+        recs = raw.get(eid, [])
+        if eid in pb:                                   # appeared or changed: its record retained at b
+            rb = [e for at, e in recs if at == b]
+            t = _api_time(rb[-1].get("update-time")) if rb else ""
+            rule = "changed" if eid in pa else "appeared"
+        else:                                           # gone: latest record at or before a
+            ra = [e for at, e in recs if at <= a]
+            t = ""
+            if ra and _time(ra[-1].get("update-time")) == updated.get(eid, ""):
+                t = _api_time(ra[-1].get("update-expiry-time"))
+            rule = "gone_at_expiry"
+        if t and a < t <= b:
+            plan[eid] = (rule, t)
+        else:                                           # present on both sides: only the version is unknown
+            plan[eid] = ("version_unknown", "") if rule == "changed" else ("uncertain", "")
+    return plan
+
+
 def rebuild_filled() -> int:
-    """Rewrite data/filled.csv: one row per failed run, filled from its neighbours when nothing changed between the
-    successful runs before and after it. Idempotent; observed tables are never edited. Returns the filled count."""
+    """Rewrite data/filled.csv (one row per failed run) and data/filled_events/YYYY-MM.csv (one row per event in each
+    failed run's slot). Each event takes the state of the successful run before (prev_ok) or after (next_ok) the
+    failure, switching at the time 511NY itself gives for the change (see _gap_plan); events whose change has no such
+    time are marked uncertain (or version_unknown when present on both sides). n_events = events known present,
+    n_uncertain = presence or values unknown. filled=1: every event known; partial: some uncertain; "": no successful run after yet.
+    Idempotent; observed tables are never edited. Returns the number of fully filled runs."""
     runs = read_all("runs")
     failed = sorted((r for r in runs if r["status"] == "failed"), key=lambda r: r["started_at"])
     if not failed:
         return 0
     ok = sorted((r["started_at"], r["n_events"]) for r in runs if r["status"] in ("ok", "push_failed"))
-    seen = [c["seen_at"] for c in read_all("changes")]
-    rows = []
+    changes = read_all("changes")
+    updated = {e["event_id"]: e["updated"] for e in read_all("events")}
+    raw = None
+    plans: dict[tuple[str, str], dict] = {}
+    rows, ev_rows = [], []
     for r in failed:
         t = r["started_at"]
         prev = [o for o in ok if o[0] < t]
         nxt = [o for o in ok if o[0] > t]
         a = prev[-1][0] if prev else ""
-        b, n_b = nxt[0] if nxt else ("", "")
-        across = sum(1 for x in seen if a < x <= b) if (a and b) else ""
-        filled = "" if across == "" else ("1" if across == 0 else "0")
-        rows.append({"run_id": r["run_id"], "slot": iso(round(parse_iso(t) / 900) * 900),
-                     "scheduled_at": r["scheduled_at"], "started_at": t, "error": r["error"], "prev_ok": a,
-                     "next_ok": b, "filled": filled, "n_events": n_b if filled == "1" else "",
-                     "changes_across": across})
+        b = nxt[0][0] if nxt else ""
+        slot = iso(round(parse_iso(t) / 900) * 900)
+        row = {"run_id": r["run_id"], "slot": slot, "scheduled_at": r["scheduled_at"], "started_at": t,
+               "error": r["error"], "prev_ok": a, "next_ok": b, "filled": "", "n_events": "", "n_uncertain": "",
+               "changes_across": ""}
+        if a and b:
+            if (a, b) not in plans:
+                if raw is None:
+                    raw = _raw_index()
+                plans[(a, b)] = _gap_plan(a, b, changes, raw, updated)
+            known = unsure = 0
+            for eid, (rule, sw) in sorted(plans[(a, b)].items()):
+                if rule == "uncertain":
+                    present, as_of = "?", ""
+                elif rule == "version_unknown":
+                    present, as_of = "1", ""
+                elif rule == "unchanged":
+                    present, as_of = "1", a
+                elif rule == "appeared":
+                    present, as_of = ("1", b) if t >= sw else ("0", "")
+                elif rule == "changed":
+                    present, as_of = "1", (b if t >= sw else a)
+                else:                                   # gone_at_expiry
+                    present, as_of = ("1", a) if t < sw else ("0", "")
+                if present == "0":
+                    continue
+                known += present == "1"
+                unsure += present == "?" or rule == "version_unknown"
+                ev_rows.append({"run_id": r["run_id"], "slot": slot, "event_id": eid, "present": present,
+                                "state_as_of": as_of, "rule": rule, "switch_at": sw})
+            row.update(filled="1" if not unsure else "partial", n_events=known, n_uncertain=unsure,
+                       changes_across=sum(1 for c in changes if a < c["seen_at"] <= b))
+        rows.append(row)
     write_csv(data() / "filled.csv", rows, FILL_FIELDS)
+    for old in (data() / "filled_events").glob("*.csv"):
+        old.unlink()
+    append_rows("filled_events", ev_rows, FILL_EVENT_FIELDS, "slot")
     return sum(x["filled"] == "1" for x in rows)
 
 
