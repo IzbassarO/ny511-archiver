@@ -9,6 +9,10 @@ Tables (CSV, one file per month, under data/):
   changes/YYYY-MM.csv  event_id, seen_at, field, old, new — every change of a tracked field, plus the pseudo-field
                        `_present` ("" -> "1" first appearance, "1" -> "0" gone from the feed, "0" -> "1" back again)
   gaps.csv             no_data_from, no_data_to, minutes — successful runs more than GAP_SECONDS (25 min) apart
+  filled.csv           slot, gap_from, gap_to, filled, n_events, changes_across — one row per missing 15-min slot of a
+                       gap. filled=1 when the successful runs on both sides of the gap agree (no event appeared, changed
+                       or went away across it): the slot then carries the state of gap_from forward. filled=0 otherwise.
+                       Derived only: rebuilt from runs/changes/gaps (`python3 archive.py --rebuild-filled`).
   raw/YYYY-MM/YYYY-MM-DD.json.gz        the day's first full Onondaga snapshot (written once)
   raw/YYYY-MM/YYYY-MM-DD/HHMMSS.json.gz the raw record of every event that appeared or changed in that run
 Winter road-condition segments with "no active reporting" are not events and are skipped.
@@ -26,6 +30,7 @@ import base64
 import csv
 import datetime as dt
 import gzip
+import http.client
 import json
 import os
 import sys
@@ -42,12 +47,19 @@ GAP_S = int(os.environ.get("GAP_SECONDS", str(25 * 60)))
 CRON_MINUTES = (7, 22, 37, 52)
 # A trigger within this long after the last successful run is a duplicate (cron-job.org + GitHub schedule) and is skipped.
 MIN_INTERVAL_S = int(os.environ.get("MIN_INTERVAL_SECONDS", str(10 * 60)))
-TIMEOUT_S = 40
+# CARS sits behind nginx, which gives up after 60 s (HTTP 504); the full statewide body then takes ~3-4 min to arrive.
+# The timeout is per socket read, so it must exceed 60 s or a slow-but-healthy response is cut off.
+TIMEOUT_S = int(os.environ.get("NY511_TIMEOUT_SECONDS", "90"))
+FETCH_TRIES = 3
+RETRY_WAIT_S = (20, 40)          # pause before try 2 and 3
+FETCH_BUDGET_S = 300             # never start another try after this many seconds (job limit, next trigger)
+SLOT_S = 15 * 60
 TRACKED = ["category", "type", "road", "direction", "description", "lanes", "start", "end", "geometry"]
 EVENT_FIELDS = ["event_id", *TRACKED, "updated", "first_seen", "last_seen"]
 RUN_FIELDS = ["run_id", "scheduled_at", "started_at", "status", "n_events", "error"]
 CHANGE_FIELDS = ["event_id", "seen_at", "field", "old", "new"]
 GAP_FIELDS = ["no_data_from", "no_data_to", "minutes"]
+FILL_FIELDS = ["slot", "gap_from", "gap_to", "filled", "n_events", "changes_across"]
 
 
 def iso(t: float) -> str:
@@ -126,19 +138,54 @@ def record(e: dict) -> dict | None:
 
 
 # ------------------------------------------------------------------ io helpers
-def fetch() -> list:
+def fetch_once() -> list:
     user = os.environ.get("NY511_USERNAME", "").strip()
     pw = os.environ.get("NY511_PASSWORD", "").strip()
     if not (user and pw):
         raise RuntimeError("credentials not configured")
     tok = base64.b64encode(f"{user}:{pw}".encode()).decode()
     req = urllib.request.Request(FEED, headers={"Authorization": f"Basic {tok}", "Accept": "application/json",
-                                                "User-Agent": "ny511-archive"})
+                                                "Accept-Encoding": "gzip", "User-Agent": "ny511-archive"})
     with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-        events = json.load(r)
+        body = gzip.GzipFile(fileobj=r) if (r.headers.get("Content-Encoding") or "").lower() == "gzip" else r
+        events = json.load(body)
     if not isinstance(events, list):
         raise ValueError("unexpected response shape")
     return events
+
+
+def label(ex: Exception) -> str:
+    """Error class (+ HTTP code) only: messages can echo URLs or headers."""
+    code = getattr(ex, "code", None)
+    return f"{type(ex).__name__}{f' {code}' if code else ''}"
+
+
+def transient(ex: Exception) -> bool:
+    """Worth another try: timeouts, dropped connections, truncated bodies, HTTP 429/5xx. Not 401/403 or bad config."""
+    code = getattr(ex, "code", None)
+    if isinstance(code, int):
+        return code == 429 or code >= 500
+    return isinstance(ex, (OSError, ValueError, EOFError, http.client.HTTPException))
+
+
+def fetch(sleep=time.sleep, clock=time.monotonic) -> list:
+    """fetch_once with up to FETCH_TRIES tries on transient errors (511NY often times out for a few minutes).
+    The last error is raised with the number of tries appended to its label (via .tries)."""
+    start = clock()
+    for i in range(FETCH_TRIES):
+        try:
+            return fetch_once()
+        except Exception as ex:
+            ex.tries = i + 1
+            last = i == FETCH_TRIES - 1 or not transient(ex)
+            if not last:
+                wait = RETRY_WAIT_S[min(i, len(RETRY_WAIT_S) - 1)]
+                last = clock() - start + wait > FETCH_BUDGET_S
+            if last:
+                raise
+            print(f"try {i + 1} failed ({label(ex)}); retrying in {wait} s")
+            sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def read_csv(p: Path) -> list[dict]:
@@ -303,6 +350,8 @@ def run(run_info: dict, events: list | None, error: str = "") -> dict:
         if raw_changes:
             write_gz_json(raw_dir / now_s[:10] / f"{now_s[11:19].replace(':', '')}.json.gz",
                           {"seen": now_s, "events": [c["event"] for c in raw_changes]})
+        if gaps:
+            summary["filled_slots"] = rebuild_filled()
     st["saved"] = now_s
     save_state(st, STATE_FILES[1])
     fp.unlink(missing_ok=True)
@@ -312,11 +361,44 @@ def run(run_info: dict, events: list | None, error: str = "") -> dict:
     return summary
 
 
+# ------------------------------------------------------------------ gap filling
+def gap_slots(a: float, b: float) -> list[str]:
+    """Nominal quarter-hour slots (UTC) that had no successful run between successful runs at a and b."""
+    out, t = [], a + SLOT_S
+    while t < b - SLOT_S / 2:
+        out.append(iso(round(t / SLOT_S) * SLOT_S))
+        t += SLOT_S
+    return out
+
+
+def rebuild_filled() -> int:
+    """Rewrite data/filled.csv from gaps.csv, changes and runs (idempotent). A gap is filled when the successful run
+    that ended it saw no change at all (no appear/change/gone/back): the feed was the same on both sides, so each
+    missing slot takes the state of the run before the gap (active_at gives it, coverage 'filled').
+    Returns the number of filled slots."""
+    gaps = read_csv(data() / "gaps.csv")
+    if not gaps:
+        return 0
+    n_at = {r["started_at"]: r["n_events"] for r in read_all("runs") if r["status"] in ("ok", "push_failed")}
+    seen = [c["seen_at"] for c in read_all("changes")]
+    rows = []
+    for g in gaps:
+        a, b = g["no_data_from"], g["no_data_to"]
+        across = sum(1 for s in seen if a < s <= b)
+        for slot in gap_slots(parse_iso(a), parse_iso(b)):
+            rows.append({"slot": slot, "gap_from": a, "gap_to": b, "filled": "0" if across else "1",
+                         "n_events": "" if across else n_at.get(b, ""), "changes_across": across})
+    rows.sort(key=lambda r: r["slot"])
+    write_csv(data() / "filled.csv", rows, FILL_FIELDS)
+    return sum(r["filled"] == "1" for r in rows)
+
+
 # ------------------------------------------------------------------ reconstruction
 def active_at(ts: str | float) -> dict:
     """Events present in the 511NY feed at time ts (ISO 'YYYY-MM-DDTHH:MM:SSZ' or epoch seconds), with their field
     values as of ts. Resolution = run spacing (the state at ts is the state of the last successful run <= ts).
-    coverage = 'ok' | 'gap' (no successful run within GAP_SECONDS before ts) | 'before_archive'."""
+    coverage = 'ok' | 'filled' (inside a gap whose two sides agree, see filled.csv) | 'gap' (no successful run within
+    GAP_SECONDS before ts and the feed changed across the gap, or the gap is still open) | 'before_archive'."""
     t = ts if isinstance(ts, (int, float)) else parse_iso(ts)
     runs = sorted(parse_iso(r["started_at"]) for r in read_all("runs") if r["status"] in ("ok", "push_failed"))  # push_failed: fetched; committed by the next run
     prev = [r for r in runs if r <= t]
@@ -326,6 +408,10 @@ def active_at(ts: str | float) -> dict:
     coverage = "ok" if t - as_of <= GAP_S else "gap"
     later = sorted((c for c in read_all("changes") if parse_iso(c["seen_at"]) > as_of),
                    key=lambda c: c["seen_at"], reverse=True)
+    if coverage == "gap":
+        nxt = [r for r in runs if r > t]
+        if nxt and not any(parse_iso(c["seen_at"]) <= nxt[0] for c in later):
+            coverage = "filled"
     present_changes: dict[str, list[dict]] = {}
     for c in read_all("changes"):
         if c["field"] == "_present":
@@ -364,6 +450,9 @@ def main() -> int:
     sched = scheduled_slot(t0) if os.environ.get("GITHUB_EVENT_NAME", "") in ("schedule", "workflow_dispatch") else ""
     info = {"run_id": os.environ.get("GITHUB_RUN_ID") or f"local-{int(t0)}", "scheduled_at": sched,
             "started_at": started}
+    if sys.argv[1:] == ["--rebuild-filled"]:
+        print(f"filled slots: {rebuild_filled()}")
+        return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--record-failure":
         record_failure(info, sys.argv[2])
         print(f"recorded failed run: {sys.argv[2]}")
@@ -373,13 +462,14 @@ def main() -> int:
     try:
         events, err = fetch(), ""
     except Exception as ex:  # record the class only: messages can echo URLs or headers
-        code = getattr(ex, "code", None)
-        events, err = None, f"{type(ex).__name__}{f' {code}' if code else ''}"
+        tries = getattr(ex, "tries", 1)
+        events, err = None, label(ex) + (f" x{tries}" if tries > 1 else "")
     s = run(info, events, err)
     late = f", late {round((t0 - parse_iso(sched)) / 60)} min" if sched else ""
     print(f"{'ok' if s['ok'] else 'FAILED ' + err}: {time.time() - t0:.1f}s{late}; onondaga {s['onondaga']}, "
           f"new {s['new']}, changed fields {s['changed_fields']}, gone {s['gone']}, back {s['back']}, "
-          f"gap {s['gap']}, data_changed {s['data_changed']}")
+          f"gap {s['gap']}, data_changed {s['data_changed']}"
+          + (f", filled slots {s['filled_slots']}" if "filled_slots" in s else ""))
     return 0 if s["ok"] else 1
 
 

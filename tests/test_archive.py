@@ -140,6 +140,79 @@ class ArchiveTest(unittest.TestCase):
                 if v is not None:
                     os.environ[k] = v
 
+    def _fetch_with(self, outcomes, clock_step=0.0):
+        """Run archive.fetch with fetch_once replaced by the given outcomes (exception -> raised)."""
+        calls, waits, now = [], [], [0.0]
+
+        def once():
+            o = outcomes[len(calls)]
+            calls.append(o)
+            if isinstance(o, Exception):
+                raise o
+            return o
+
+        def clock():
+            now[0] += clock_step
+            return now[0]
+
+        orig = archive.fetch_once
+        archive.fetch_once = once
+        try:
+            return archive.fetch(sleep=waits.append, clock=clock), calls, waits
+        finally:
+            archive.fetch_once = orig
+
+    def test_fetch_retries_transient_errors(self):
+        import urllib.error
+        e504 = urllib.error.HTTPError(archive.FEED, 504, "Gateway Time-out", {}, None)
+        out, calls, waits = self._fetch_with([TimeoutError(), e504, [ev("A")]])
+        self.assertEqual((len(out), len(calls), waits), (1, 3, [20, 40]))
+
+    def test_fetch_gives_up_and_reports_tries(self):
+        with self.assertRaises(TimeoutError) as cm:
+            self._fetch_with([TimeoutError()] * 3)
+        self.assertEqual(cm.exception.tries, 3)
+        self.assertEqual(archive.label(cm.exception), "TimeoutError")
+
+    def test_fetch_no_retry_on_auth_error(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._fetch_with([urllib.error.HTTPError(archive.FEED, 401, "Unauthorized", {}, None)])
+        self.assertEqual(cm.exception.tries, 1)
+
+    def test_fetch_respects_time_budget(self):
+        with self.assertRaises(TimeoutError) as cm:     # each clock() call advances 300 s: no time for try 2
+            self._fetch_with([TimeoutError()] * 3, clock_step=300)
+        self.assertEqual(cm.exception.tries, 1)
+
+    def test_gap_without_changes_is_filled(self):
+        go(T0, [ev("A")])
+        go(T0 + 900, None, "TimeoutError")
+        go(T0 + 1800, None, "TimeoutError")
+        s = go(T0 + 2700, [ev("A")])                    # same feed on both sides of a 45-min gap
+        self.assertEqual((s["gap"], s["filled_slots"]), (True, 2))
+        f = archive.read_csv(archive.ROOT / "data" / "filled.csv")
+        self.assertEqual([(r["slot"], r["filled"], r["n_events"]) for r in f],
+                         [(archive.iso(round((T0 + 900) / 900) * 900), "1", "1"),
+                          (archive.iso(round((T0 + 1800) / 900) * 900), "1", "1")])
+        a = archive.active_at(T0 + 1800)
+        self.assertEqual((a["coverage"], [x["event_id"] for x in a["events"]]), ("filled", ["A"]))
+
+    def test_gap_with_changes_is_not_filled(self):
+        go(T0, [ev("A")])
+        s = go(T0 + 2700, [ev("A"), ev("B")])           # B appeared somewhere inside the gap: unknown when
+        self.assertEqual(s["filled_slots"], 0)
+        f = archive.read_csv(archive.ROOT / "data" / "filled.csv")
+        self.assertEqual([(r["filled"], r["changes_across"]) for r in f], [("0", "1"), ("0", "1")])
+        self.assertEqual(archive.active_at(T0 + 1800)["coverage"], "gap")
+
+    def test_rebuild_filled_idempotent(self):
+        go(T0, [ev("A")])
+        go(T0 + 1800, [ev("A")])
+        before = (archive.ROOT / "data" / "filled.csv").read_text()
+        self.assertEqual(archive.rebuild_filled(), 1)
+        self.assertEqual((archive.ROOT / "data" / "filled.csv").read_text(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

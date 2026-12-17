@@ -21,7 +21,7 @@ jobs:
   archive:
     if: github.repository == 'IzbassarO/ny511-archiver'
     runs-on: ubuntu-latest
-    timeout-minutes: 7          # fetch ~2 min + up to 3 push attempts
+    timeout-minutes: 13         # fetch ~4 min, up to 3 tries within 5 min (+ last body ~4 min), + 3 push attempts
     steps:
       - uses: actions/checkout@v4
       - name: Check ARCHIVE_TOKEN
@@ -29,14 +29,29 @@ jobs:
         env:
           TOKEN: ${{ secrets.ARCHIVE_TOKEN }}
         run: |
+          # 401/403/404 = the token is bad. Anything else (5xx, 429, network: 000) is GitHub being briefly unavailable:
+          # try again (3 tries, 15 s apart) and never call it an expired token.
           code=000
           if [ -n "$TOKEN" ]; then
-            code=$(curl -s -o /dev/null -D headers.txt -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
-              https://api.github.com/repos/IzbassarO/ny511-archive) || code=000
+            for i in 1 2 3; do
+              code=$(curl -s -o /dev/null -D headers.txt -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
+                https://api.github.com/repos/IzbassarO/ny511-archive) || code=000
+              case "$code" in 200|401|403|404) break ;; esac
+              if [ "$i" -lt 3 ]; then echo "GitHub API answered HTTP $code (try $i); retrying in 15 s"; sleep 15; fi
+            done
           fi
           if [ "$code" != 200 ]; then
-            echo "::error title=ARCHIVE_TOKEN expired/invalid::ARCHIVE_TOKEN expired/invalid (HTTP $code). Create a new fine-grained token for IzbassarO/ny511-archive (Contents: read and write) and update the ARCHIVE_TOKEN secret. This run is logged as failed and the missing period as a gap."
             rm -f headers.txt
+            case "$code" in
+              401|403|404|000)
+                if [ -z "$TOKEN" ] || [ "$code" != 000 ]; then
+                  echo "error=ARCHIVE_TOKEN expired/invalid" >> "$GITHUB_OUTPUT"
+                  echo "::error title=ARCHIVE_TOKEN expired/invalid::ARCHIVE_TOKEN expired/invalid (HTTP $code). Create a new fine-grained token for IzbassarO/ny511-archive (Contents: read and write) and update the ARCHIVE_TOKEN secret. This run is logged as failed and the missing period as a gap."
+                  exit 1
+                fi ;;
+            esac
+            echo "error=GitHub API unavailable (HTTP $code)" >> "$GITHUB_OUTPUT"
+            echo "::error title=GitHub API unavailable::GitHub API answered HTTP $code three times; the token is probably fine. This run is logged as failed and the missing period as a gap."
             exit 1
           fi
           exp=$(grep -i '^github-authentication-token-expiration:' headers.txt | cut -d' ' -f2- | tr -d '\r' || true)
@@ -78,7 +93,8 @@ jobs:
         if: failure() && steps.token.outcome == 'failure'
         env:
           ARCHIVE_ROOT: archive
-        run: python3 archive.py --record-failure "ARCHIVE_TOKEN expired/invalid" || true
+          ERROR: ${{ steps.token.outputs.error || 'ARCHIVE_TOKEN expired/invalid' }}
+        run: python3 archive.py --record-failure "$ERROR" || true
       - name: Commit to the data repo if data changed
         if: always() && steps.token.outcome == 'success'
         working-directory: archive
